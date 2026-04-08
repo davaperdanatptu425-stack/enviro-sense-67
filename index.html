@@ -1,0 +1,944 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EnviroSense — IoT Monitor</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,300&display=swap" rel="stylesheet" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/luxon@3.4.0/build/global/luxon.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-luxon@1.3.1/dist/chartjs-adapter-luxon.umd.min.js"></script>
+
+  <!-- Firebase SDKs -->
+  <script type="module">
+    import { initializeApp }       from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+    import { getDatabase, ref, onValue, set, query, limitToLast, orderByKey }
+      from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
+
+    // ════════════════════════════════════════
+    //  ⚙️  FIREBASE CONFIG — Ganti dengan milik Anda
+    // ════════════════════════════════════════
+    const firebaseConfig = {
+  apiKey: "AIzaSyDBw6VfZBMnefng7vIG213-ajBzDweCT8g",
+  authDomain: "pemantau-kualitas-udara-c5dfe.firebaseapp.com",
+  databaseURL: "https://pemantau-kualitas-udara-c5dfe-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "pemantau-kualitas-udara-c5dfe",
+  storageBucket: "pemantau-kualitas-udara-c5dfe.firebasestorage.app",
+  messagingSenderId: "1090648339822",
+  appId: "1:1090648339822:web:138178a1804d3a33dbfd7f"
+};
+
+    // ════════════════════════════════════════
+
+    const app = initializeApp(firebaseConfig);
+    const db  = getDatabase(app);
+
+    // Thresholds
+    const THRESH = {
+      temp:     { warn: 30, danger: 35 },
+      humidity: { warn: 80, danger: 90 },
+      ppm:      { warn: 1000, danger: 1500 }
+    };
+
+    // Chart config
+    const MAX_CHART_POINTS = 30;
+    const chartData = {
+      labels: [],
+      temp:   [],
+      hum:    [],
+      ppm:    []
+    };
+
+    // ─── Pagination ───────────────────────────────
+    const PAGE_SIZE = 10;
+    let   allLogs   = [];
+    let   currentPage = 1;
+
+    // ─── Toast ────────────────────────────────────
+    function showToast(msg, type = "danger") {
+      const t = document.getElementById("toast");
+      t.className = `toast toast--${type} toast--show`;
+      t.innerHTML = `<span class="toast__icon">${type === "danger" ? "⚠️" : "ℹ️"}</span>${msg}`;
+      clearTimeout(t._timer);
+      t._timer = setTimeout(() => t.classList.remove("toast--show"), 4500);
+    }
+
+    // ─── Status badge ────────────────────────────
+    function setStatus(online) {
+      const dot  = document.getElementById("status-dot");
+      const text = document.getElementById("status-text");
+      dot.className  = `status-dot ${online ? "online" : "offline"}`;
+      text.textContent = online ? "Online" : "Offline";
+    }
+
+    // ─── Card coloring ────────────────────────────
+    function getLevel(key, val) {
+      if (val >= THRESH[key].danger) return "danger";
+      if (val >= THRESH[key].warn)   return "warn";
+      return "ok";
+    }
+    function applyCardLevel(cardId, level) {
+      const card = document.getElementById(cardId);
+      card.dataset.level = level;
+    }
+
+    // ─── Update metric cards ─────────────────────
+    function updateCards(data) {
+      if (data.temperature !== undefined && data.temperature !== -1) {
+        const t = parseFloat(data.temperature).toFixed(1);
+        document.getElementById("val-temp").textContent = t;
+        const lvl = getLevel("temp", parseFloat(t));
+        applyCardLevel("card-temp", lvl);
+        if (lvl === "danger") showToast(`🌡️ Suhu kritis: ${t}°C (batas: ${THRESH.temp.danger}°C)`);
+      }
+      if (data.humidity !== undefined) {
+        const h = parseFloat(data.humidity).toFixed(1);
+        document.getElementById("val-hum").textContent = h;
+        const lvl = getLevel("humidity", parseFloat(h));
+        applyCardLevel("card-hum", lvl);
+      }
+      if (data.gas_ppm !== undefined) {
+        const p = parseFloat(data.gas_ppm).toFixed(1);
+        document.getElementById("val-ppm").textContent = p;
+        const lvl = getLevel("ppm", parseFloat(p));
+        applyCardLevel("card-ppm", lvl);
+        if (lvl === "danger") showToast(`💨 Kadar gas berbahaya: ${p} PPM (batas: ${THRESH.ppm.danger} PPM)`);
+      }
+      if (data.timestamp) {
+        document.getElementById("last-update").textContent = "Update: " + data.timestamp.replace("T", " ");
+      }
+    }
+
+    // ─── Chart Init ───────────────────────────────
+    let myChart;
+    function initChart() {
+      const ctx = document.getElementById("sensorChart").getContext("2d");
+
+      const baseDatasetCfg = {
+        tension: 0.35,
+        borderWidth: 2,
+        pointRadius: 3,
+        pointHoverRadius: 6,
+        fill: true,
+      };
+
+      myChart = new Chart(ctx, {
+        type: "line",
+        data: {
+          labels: chartData.labels,
+          datasets: [
+            {
+              ...baseDatasetCfg,
+              label: "Suhu (°C)",
+              data: chartData.temp,
+              borderColor: "#f97316",
+              backgroundColor: "rgba(249,115,22,0.08)",
+              yAxisID: "yLeft",
+            },
+            {
+              ...baseDatasetCfg,
+              label: "Kelembapan (%)",
+              data: chartData.hum,
+              borderColor: "#38bdf8",
+              backgroundColor: "rgba(56,189,248,0.08)",
+              yAxisID: "yLeft",
+            },
+            {
+              ...baseDatasetCfg,
+              label: "Kadar Gas (PPM)",
+              data: chartData.ppm,
+              borderColor: "#a78bfa",
+              backgroundColor: "rgba(167,139,250,0.08)",
+              yAxisID: "yRight",
+              borderDash: [4, 2],
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: "index", intersect: false },
+          animation: { duration: 300 },
+          plugins: {
+            legend: {
+              display: true,
+              labels: { color: "#94a3b8", font: { family: "'DM Sans', sans-serif", size: 12 } }
+            },
+            tooltip: {
+              backgroundColor: "#0f172a",
+              titleColor: "#e2e8f0",
+              bodyColor: "#94a3b8",
+              borderColor: "#334155",
+              borderWidth: 1,
+              padding: 12,
+              callbacks: {
+                label(ctx) {
+                  const units = ["°C", "%", " PPM"];
+                  return ` ${ctx.dataset.label}: ${ctx.parsed.y.toFixed(1)}${units[ctx.datasetIndex]}`;
+                }
+              }
+            }
+          },
+          scales: {
+            x: {
+              ticks: {
+                color: "#64748b",
+                maxRotation: 0,
+                maxTicksLimit: 8,
+                font: { family: "'Space Mono', monospace", size: 10 }
+              },
+              grid: { color: "rgba(255,255,255,0.04)" }
+            },
+            yLeft: {
+              type: "linear",
+              position: "left",
+              ticks: { color: "#64748b", font: { size: 11 } },
+              grid: { color: "rgba(255,255,255,0.05)" },
+              title: { display: true, text: "Suhu (°C) / Kelembapan (%)", color: "#64748b", font: { size: 11 } }
+            },
+            yRight: {
+              type: "linear",
+              position: "right",
+              ticks: { color: "#a78bfa", font: { size: 11 } },
+              grid: { display: false },
+              title: { display: true, text: "Gas (PPM)", color: "#a78bfa", font: { size: 11 } }
+            }
+          }
+        }
+      });
+    }
+
+    // ─── Update Chart ─────────────────────────────
+    function pushToChart(data) {
+      if (!data.timestamp || data.temperature === undefined) return;
+      const label = data.timestamp.split("T")[1] || data.timestamp;
+      chartData.labels.push(label);
+      chartData.temp.push(parseFloat(data.temperature));
+      chartData.hum.push(parseFloat(data.humidity));
+      chartData.ppm.push(parseFloat(data.gas_ppm));
+
+      if (chartData.labels.length > MAX_CHART_POINTS) {
+        chartData.labels.shift();
+        chartData.temp.shift();
+        chartData.hum.shift();
+        chartData.ppm.shift();
+      }
+      myChart.update("none");
+    }
+
+    // ─── Table ────────────────────────────────────
+    function renderTable() {
+      const tbody   = document.getElementById("log-tbody");
+      const total   = allLogs.length;
+      const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+      currentPage   = Math.min(currentPage, totalPages);
+      const start   = (currentPage - 1) * PAGE_SIZE;
+      const slice   = allLogs.slice(start, start + PAGE_SIZE);
+
+      tbody.innerHTML = slice.map((d, i) => {
+        const lvlT = getLevel("temp", parseFloat(d.temperature));
+        const lvlH = getLevel("humidity", parseFloat(d.humidity));
+        const lvlP = getLevel("ppm", parseFloat(d.gas_ppm));
+        const badge = (lvl) =>
+          lvl === "danger" ? "🔴" : lvl === "warn" ? "🟡" : "🟢";
+
+        return `<tr class="table-row">
+          <td class="td-mono">${total - start - i}</td>
+          <td class="td-mono">${d.timestamp || "—"}</td>
+          <td class="td-val td-${lvlT}">${badge(lvlT)} ${parseFloat(d.temperature).toFixed(1)} °C</td>
+          <td class="td-val td-${lvlH}">${badge(lvlH)} ${parseFloat(d.humidity).toFixed(1)} %</td>
+          <td class="td-val td-${lvlP}">${badge(lvlP)} ${parseFloat(d.gas_ppm).toFixed(1)} PPM</td>
+        </tr>`;
+      }).join("");
+
+      document.getElementById("page-info").textContent =
+        `Halaman ${currentPage} / ${totalPages} (${total} data)`;
+      document.getElementById("btn-prev").disabled = currentPage <= 1;
+      document.getElementById("btn-next").disabled = currentPage >= totalPages;
+    }
+
+    // ─── Firebase Listeners ───────────────────────
+    function startListeners() {
+      // Latest data
+      onValue(ref(db, "/latest"), snap => {
+        if (!snap.exists()) return;
+        const d = snap.val();
+        setStatus(true);
+        updateCards(d);
+        pushToChart(d);
+      });
+
+      // Logs history (ambil 200 terbaru)
+      const logsQ = query(ref(db, "/logs"), orderByKey(), limitToLast(200));
+      onValue(logsQ, snap => {
+        if (!snap.exists()) return;
+        const raw = snap.val();
+        allLogs = Object.values(raw).reverse(); // terbaru di atas
+        renderTable();
+      });
+
+      // Control settings
+      onValue(ref(db, "/control"), snap => {
+        if (!snap.exists()) return;
+        const ctrl = snap.val();
+        if (ctrl.interval_ms !== undefined) {
+          document.getElementById("interval-input").value = ctrl.interval_ms / 1000;
+        }
+        if (ctrl.is_logging !== undefined) {
+          const btn = document.getElementById("btn-logging");
+          const ind = document.getElementById("logging-indicator");
+          if (ctrl.is_logging) {
+            btn.textContent = "⏹ Stop Logging";
+            btn.dataset.state = "active";
+            ind.textContent = "● LOGGING AKTIF";
+            ind.className = "logging-badge active";
+          } else {
+            btn.textContent = "▶ Start Logging";
+            btn.dataset.state = "idle";
+            ind.textContent = "○ Logging Berhenti";
+            ind.className = "logging-badge idle";
+          }
+        }
+      });
+    }
+
+    // ─── Control Actions ──────────────────────────
+    window.toggleLogging = async function() {
+      const btn = document.getElementById("btn-logging");
+      const isActive = btn.dataset.state === "active";
+      await set(ref(db, "/control/is_logging"), !isActive);
+    };
+
+    window.setInterval_ = async function() {
+      const sec = parseFloat(document.getElementById("interval-input").value);
+      if (isNaN(sec) || sec < 1 || sec > 60) {
+        showToast("Interval harus antara 1–60 detik", "warn");
+        return;
+      }
+      await set(ref(db, "/control/interval_ms"), Math.round(sec * 1000));
+      showToast(`✅ Interval diatur ke ${sec} detik`, "success");
+    };
+
+    window.prevPage = function() { currentPage--; renderTable(); };
+    window.nextPage = function() { currentPage++; renderTable(); };
+
+    // ─── Init ─────────────────────────────────────
+    window.addEventListener("DOMContentLoaded", () => {
+      initChart();
+      startListeners();
+
+      // Connection state check
+      setInterval(() => {
+        // Simple heuristic: if latest timestamp is older than 2× interval, mark offline
+        const lastTxt = document.getElementById("last-update").textContent;
+        // Real check would compare timestamps; simplified here
+      }, 10000);
+    });
+  </script>
+
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg-base:    #060d1a;
+      --bg-surface: #0d1b2e;
+      --bg-card:    #0f2040;
+      --bg-raised:  #152848;
+      --border:     #1e3a5f;
+      --border-dim: #152035;
+      --text-primary:   #e2e8f0;
+      --text-secondary: #7fa8cc;
+      --text-muted:     #3d6280;
+      --accent-blue:  #38bdf8;
+      --accent-orange: #f97316;
+      --accent-purple: #a78bfa;
+      --accent-green:  #34d399;
+      --ok:     #34d399;
+      --warn:   #fbbf24;
+      --danger: #f43f5e;
+      --font-display: 'Space Mono', monospace;
+      --font-body:    'DM Sans', sans-serif;
+      --radius: 12px;
+      --shadow: 0 4px 24px rgba(0,0,0,0.4);
+    }
+
+    html { font-size: 16px; scroll-behavior: smooth; }
+
+    body {
+      font-family: var(--font-body);
+      background-color: var(--bg-base);
+      color: var(--text-primary);
+      min-height: 100vh;
+      background-image:
+        radial-gradient(ellipse 60% 40% at 70% -10%, rgba(56,189,248,0.06) 0%, transparent 70%),
+        radial-gradient(ellipse 40% 30% at 10% 90%, rgba(167,139,250,0.05) 0%, transparent 60%);
+    }
+
+    /* ── Scrollbar ── */
+    ::-webkit-scrollbar { width: 6px; }
+    ::-webkit-scrollbar-track { background: var(--bg-base); }
+    ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+
+    /* ── Layout ── */
+    .app-wrapper {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 0 20px 60px;
+    }
+
+    /* ── Header ── */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 24px 0 20px;
+      border-bottom: 1px solid var(--border-dim);
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .header__brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .header__logo {
+      width: 40px; height: 40px;
+      background: linear-gradient(135deg, var(--accent-blue), var(--accent-purple));
+      border-radius: 10px;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 20px;
+    }
+    .header__title {
+      font-family: var(--font-display);
+      font-size: 1.3rem;
+      letter-spacing: -0.5px;
+      color: var(--text-primary);
+    }
+    .header__title span { color: var(--accent-blue); }
+    .header__subtitle {
+      font-size: 0.75rem;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+    .header__right {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+
+    /* ── Status Dot ── */
+    .status-badge {
+      display: flex; align-items: center; gap: 8px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-dim);
+      border-radius: 999px;
+      padding: 6px 14px;
+      font-size: 0.75rem;
+      color: var(--text-secondary);
+    }
+    .status-dot {
+      width: 8px; height: 8px;
+      border-radius: 50%;
+      background: var(--text-muted);
+    }
+    .status-dot.online  { background: var(--ok);    box-shadow: 0 0 0 3px rgba(52,211,153,0.25); animation: pulse 2s infinite; }
+    .status-dot.offline { background: var(--danger); }
+    @keyframes pulse {
+      0%,100% { box-shadow: 0 0 0 3px rgba(52,211,153,0.25); }
+      50%      { box-shadow: 0 0 0 6px rgba(52,211,153,0.1); }
+    }
+
+    /* ── Sections ── */
+    .section { margin-top: 32px; }
+    .section-title {
+      font-family: var(--font-display);
+      font-size: 0.7rem;
+      letter-spacing: 2px;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      margin-bottom: 14px;
+    }
+
+    /* ── Metric Cards ── */
+    .cards-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 16px;
+    }
+    .metric-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-dim);
+      border-radius: var(--radius);
+      padding: 22px 20px 18px;
+      position: relative;
+      overflow: hidden;
+      transition: border-color .3s, box-shadow .3s;
+    }
+    .metric-card::before {
+      content: '';
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      height: 2px;
+      background: var(--card-accent, var(--border));
+      border-radius: var(--radius) var(--radius) 0 0;
+    }
+    #card-temp  { --card-accent: var(--accent-orange); }
+    #card-hum   { --card-accent: var(--accent-blue); }
+    #card-ppm   { --card-accent: var(--accent-purple); }
+
+    .metric-card[data-level="warn"]   { border-color: rgba(251,191,36,0.4);  box-shadow: 0 0 20px rgba(251,191,36,0.08); }
+    .metric-card[data-level="danger"] { border-color: rgba(244,63,94,0.5);   box-shadow: 0 0 24px rgba(244,63,94,0.15); animation: cardPulse 1.5s ease-in-out infinite; }
+    @keyframes cardPulse {
+      0%,100% { box-shadow: 0 0 24px rgba(244,63,94,0.15); }
+      50%      { box-shadow: 0 0 36px rgba(244,63,94,0.3); }
+    }
+
+    .metric-icon { font-size: 1.4rem; margin-bottom: 10px; }
+    .metric-label {
+      font-size: 0.7rem;
+      letter-spacing: 1.5px;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+    .metric-value {
+      font-family: var(--font-display);
+      font-size: 2.4rem;
+      font-weight: 700;
+      line-height: 1;
+      color: var(--text-primary);
+    }
+    .metric-unit {
+      font-size: 0.95rem;
+      color: var(--text-secondary);
+      margin-left: 2px;
+    }
+    .metric-threshold {
+      margin-top: 10px;
+      font-size: 0.7rem;
+      color: var(--text-muted);
+    }
+    .metric-card[data-level="warn"]   .metric-threshold { color: var(--warn); }
+    .metric-card[data-level="danger"] .metric-threshold { color: var(--danger); }
+
+    /* ── Two-column layout ── */
+    .two-col {
+      display: grid;
+      grid-template-columns: 1fr 340px;
+      gap: 20px;
+      align-items: start;
+    }
+    @media (max-width: 900px) {
+      .two-col { grid-template-columns: 1fr; }
+    }
+
+    /* ── Chart Card ── */
+    .chart-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-dim);
+      border-radius: var(--radius);
+      padding: 20px;
+    }
+    .chart-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 16px;
+    }
+    .chart-title {
+      font-family: var(--font-display);
+      font-size: 0.85rem;
+      color: var(--text-secondary);
+    }
+    .chart-wrap { height: 300px; position: relative; }
+
+    /* ── Control Panel ── */
+    .control-panel {
+      background: var(--bg-card);
+      border: 1px solid var(--border-dim);
+      border-radius: var(--radius);
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 22px;
+    }
+    .control-section-title {
+      font-family: var(--font-display);
+      font-size: 0.65rem;
+      letter-spacing: 2px;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      margin-bottom: 10px;
+    }
+
+    /* Logging indicator */
+    .logging-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.75rem;
+      font-family: var(--font-display);
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-bottom: 10px;
+    }
+    .logging-badge.active { color: var(--ok);  background: rgba(52,211,153,0.1); }
+    .logging-badge.idle   { color: var(--text-muted); background: rgba(255,255,255,0.05); }
+
+    /* Buttons */
+    .btn {
+      width: 100%;
+      padding: 11px 16px;
+      border-radius: 8px;
+      border: none;
+      font-family: var(--font-display);
+      font-size: 0.8rem;
+      cursor: pointer;
+      transition: opacity .2s, transform .1s;
+    }
+    .btn:hover  { opacity: .88; }
+    .btn:active { transform: scale(.97); }
+    .btn--primary { background: var(--accent-blue); color: #000; }
+    .btn--toggle  {
+      background: var(--bg-raised);
+      border: 1px solid var(--border);
+      color: var(--text-primary);
+    }
+    .btn--toggle[data-state="active"] {
+      background: rgba(244,63,94,0.15);
+      border-color: rgba(244,63,94,0.4);
+      color: var(--danger);
+    }
+
+    /* Input */
+    .input-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .input-field {
+      flex: 1;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--text-primary);
+      padding: 9px 12px;
+      font-family: var(--font-display);
+      font-size: 0.85rem;
+      outline: none;
+      transition: border-color .2s;
+    }
+    .input-field:focus { border-color: var(--accent-blue); }
+    .input-label {
+      font-size: 0.75rem;
+      color: var(--text-secondary);
+      margin-bottom: 6px;
+    }
+    .input-hint {
+      font-size: 0.7rem;
+      color: var(--text-muted);
+      margin-top: 5px;
+    }
+
+    /* ── Threshold list ── */
+    .threshold-list { display: flex; flex-direction: column; gap: 8px; }
+    .threshold-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.78rem;
+      padding: 8px 10px;
+      background: var(--bg-surface);
+      border-radius: 6px;
+    }
+    .threshold-item__name { color: var(--text-secondary); }
+    .threshold-item__val  { font-family: var(--font-display); font-size: 0.75rem; }
+    .threshold-item--warn   .threshold-item__val { color: var(--warn); }
+    .threshold-item--danger .threshold-item__val { color: var(--danger); }
+
+    /* ── Table ── */
+    .table-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-dim);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+    .table-header-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border-dim);
+    }
+    .table-title {
+      font-family: var(--font-display);
+      font-size: 0.85rem;
+      color: var(--text-secondary);
+    }
+    .table-scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; }
+    thead tr { background: var(--bg-surface); }
+    th {
+      text-align: left;
+      padding: 12px 16px;
+      font-family: var(--font-display);
+      font-size: 0.68rem;
+      letter-spacing: 1.5px;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+    .table-row { border-bottom: 1px solid var(--border-dim); transition: background .15s; }
+    .table-row:hover { background: var(--bg-raised); }
+    .table-row:last-child { border-bottom: none; }
+    td {
+      padding: 11px 16px;
+      font-size: 0.82rem;
+      vertical-align: middle;
+    }
+    .td-mono { font-family: var(--font-display); font-size: 0.75rem; color: var(--text-muted); }
+    .td-val  { font-family: var(--font-display); font-size: 0.8rem; }
+    .td-ok     { color: var(--ok); }
+    .td-warn   { color: var(--warn); }
+    .td-danger { color: var(--danger); }
+
+    /* Pagination */
+    .pagination {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 12px;
+      padding: 12px 20px;
+      border-top: 1px solid var(--border-dim);
+    }
+    .pagination__info { font-size: 0.75rem; color: var(--text-muted); }
+    .btn-page {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      border-radius: 6px;
+      padding: 6px 14px;
+      font-size: 0.75rem;
+      cursor: pointer;
+      transition: all .15s;
+    }
+    .btn-page:hover:not(:disabled) { border-color: var(--accent-blue); color: var(--accent-blue); }
+    .btn-page:disabled { opacity: .3; cursor: not-allowed; }
+
+    /* ── Toast ── */
+    .toast {
+      position: fixed;
+      bottom: 28px;
+      left: 50%;
+      transform: translateX(-50%) translateY(20px);
+      opacity: 0;
+      pointer-events: none;
+      background: var(--bg-raised);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 20px;
+      font-size: 0.85rem;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      max-width: 420px;
+      width: 90%;
+      transition: opacity .3s, transform .3s;
+      z-index: 100;
+      box-shadow: var(--shadow);
+    }
+    .toast--show { opacity: 1; transform: translateX(-50%) translateY(0); pointer-events: auto; }
+    .toast--danger  { border-color: rgba(244,63,94,0.4); }
+    .toast--warn    { border-color: rgba(251,191,36,0.4); }
+    .toast--success { border-color: rgba(52,211,153,0.4); }
+
+    /* ── Footer ── */
+    .footer {
+      text-align: center;
+      padding: 28px 0 0;
+      font-size: 0.72rem;
+      color: var(--text-muted);
+      border-top: 1px solid var(--border-dim);
+      margin-top: 40px;
+    }
+
+    /* ── Last update ── */
+    #last-update {
+      font-size: 0.7rem;
+      font-family: var(--font-display);
+      color: var(--text-muted);
+    }
+
+    /* ── Responsive ── */
+    @media (max-width: 600px) {
+      .metric-value { font-size: 2rem; }
+      .header { padding: 16px 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-wrapper">
+
+    <!-- ── Header ── -->
+    <header class="header">
+      <div class="header__brand">
+        <div class="header__logo">🌿</div>
+        <div>
+          <div class="header__title">Enviro<span>Sense</span></div>
+          <div class="header__subtitle">ESP32-S3 · DHT22 · MQ135 · Firebase RTDB</div>
+        </div>
+      </div>
+      <div class="header__right">
+        <span id="last-update" style="display:none">—</span>
+        <div class="status-badge">
+          <span class="status-dot" id="status-dot"></span>
+          <span id="status-text">Menghubungkan…</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- ── Metric Cards ── -->
+    <section class="section">
+      <div class="section-title">Pembacaan Sensor — Real-time</div>
+      <div class="cards-grid">
+
+        <div class="metric-card" id="card-temp" data-level="ok">
+          <div class="metric-icon">🌡️</div>
+          <div class="metric-label">Suhu</div>
+          <div class="metric-value"><span id="val-temp">—</span><span class="metric-unit">°C</span></div>
+          <div class="metric-threshold">⚠️ Waspada &gt;30°C &nbsp;|&nbsp; 🔴 Bahaya &gt;35°C</div>
+        </div>
+
+        <div class="metric-card" id="card-hum" data-level="ok">
+          <div class="metric-icon">💧</div>
+          <div class="metric-label">Kelembapan</div>
+          <div class="metric-value"><span id="val-hum">—</span><span class="metric-unit">%</span></div>
+          <div class="metric-threshold">⚠️ Waspada &gt;80% &nbsp;|&nbsp; 🔴 Bahaya &gt;90%</div>
+        </div>
+
+        <div class="metric-card" id="card-ppm" data-level="ok">
+          <div class="metric-icon">💨</div>
+          <div class="metric-label">Kadar Gas / Asap</div>
+          <div class="metric-value"><span id="val-ppm">—</span><span class="metric-unit">PPM</span></div>
+          <div class="metric-threshold">⚠️ Waspada &gt;350 PPM &nbsp;|&nbsp; 🔴 Bahaya &gt;400 PPM</div>
+        </div>
+
+      </div>
+    </section>
+
+    <!-- ── Chart + Control ── -->
+    <section class="section">
+      <div class="section-title">Grafik &amp; Kontrol</div>
+      <div class="two-col">
+
+        <!-- Chart -->
+        <div class="chart-card">
+          <div class="chart-header">
+            <span class="chart-title">Tren Sensor (30 titik terakhir)</span>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="sensorChart"></canvas>
+          </div>
+        </div>
+
+        <!-- Control -->
+        <div class="control-panel">
+
+          <!-- Start / Stop -->
+          <div>
+            <div class="control-section-title">Logging</div>
+            <span class="logging-badge idle" id="logging-indicator">○ Logging Berhenti</span>
+            <button class="btn btn--toggle" id="btn-logging" data-state="idle" onclick="toggleLogging()">
+              ▶ Start Logging
+            </button>
+          </div>
+
+          <!-- Interval -->
+          <div>
+            <div class="control-section-title">Interval Pengiriman</div>
+            <div class="input-label">Kirim data setiap (detik)</div>
+            <div class="input-row">
+              <input class="input-field" id="interval-input" type="number" min="1" max="60" value="5" placeholder="Detik" />
+              <button class="btn btn--primary" style="width:auto;padding:9px 16px;white-space:nowrap" onclick="setInterval_()">
+                Simpan
+              </button>
+            </div>
+            <div class="input-hint">Min: 1 detik · Maks: 60 detik</div>
+          </div>
+
+          <!-- Thresholds -->
+          <div>
+            <div class="control-section-title">Batas Peringatan</div>
+            <div class="threshold-list">
+              <div class="threshold-item threshold-item--warn">
+                <span class="threshold-item__name">🌡️ Suhu Waspada</span>
+                <span class="threshold-item__val">≥ 30 °C</span>
+              </div>
+              <div class="threshold-item threshold-item--danger">
+                <span class="threshold-item__name">🌡️ Suhu Bahaya</span>
+                <span class="threshold-item__val">≥ 35 °C</span>
+              </div>
+              <div class="threshold-item threshold-item--warn">
+                <span class="threshold-item__name">💧 Kelembapan Waspada</span>
+                <span class="threshold-item__val">≥ 80 %</span>
+              </div>
+              <div class="threshold-item threshold-item--danger">
+                <span class="threshold-item__name">💨 Gas Benzena</span>
+                <span class="threshold-item__val">≥ 400 PPM</span>
+              </div>
+            </div>
+          </div>
+
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Log Table ── -->
+    <section class="section">
+      <div class="section-title">Riwayat Data Log</div>
+      <div class="table-card">
+        <div class="table-header-bar">
+          <span class="table-title">📋 Log Sensor</span>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Waktu</th>
+                <th>Suhu (°C)</th>
+                <th>Kelembapan (%)</th>
+                <th>Kadar Gas (PPM)</th>
+              </tr>
+            </thead>
+            <tbody id="log-tbody">
+              <tr>
+                <td colspan="5" style="text-align:center;padding:30px;color:var(--text-muted)">
+                  Menunggu data…
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="pagination">
+          <span class="pagination__info" id="page-info">—</span>
+          <button class="btn-page" id="btn-prev" onclick="prevPage()" disabled>← Prev</button>
+          <button class="btn-page" id="btn-next" onclick="nextPage()" disabled>Next →</button>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      EnviroSense Dashboard · ESP32-S3 N16R8 · DHT22 + MQ135 · Firebase RTDB<br/>
+      <span style="opacity:.5">Data disimpan di Google Firebase · Semua waktu dalam WIB (UTC+7)</span>
+    </footer>
+
+  </div><!-- /app-wrapper -->
+
+  <!-- Toast -->
+  <div class="toast" id="toast"></div>
+
+</body>
+</html>
